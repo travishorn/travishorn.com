@@ -1,0 +1,298 @@
+---
+datePublished: 2026-12-07 06:00:00-05:00
+title: "Tag Vocabulary with a Decision Model"
+cover: ./images/vocabulary-classifier.webp
+tags:
+  - api
+  - automation
+  - python
+  - terminal
+  - software-engineering
+---
+
+If you have a list of vocabulary words, say, for a set of flash cards, and you
+want to tag them by topic and part of speech, you don't have to do it tediously
+one-by-one. Instead, you can use a decision model like TypeSafe's Jev. It can
+evaluate words and example sentences against yes-or-no criteria to get a
+probability score for each tag.
+
+In this post, we'll build a Python script that reads entries from a CSV file,
+checks them against tag definitions, and writes matching tags to a new column.
+
+## Set up the project
+
+Initialize a new project with `uv` and move into the directory:
+
+```bash
+uv init vocab-tagger
+cd vocab-tagger
+```
+
+The configuration uses YAML, so add `pyyaml` as a dependency:
+
+```bash
+uv add pyyaml
+```
+
+You'll also need an OpenRouter API key. Create one, and then set
+`OPENROUTER_API_KEY` in your shell environment.
+
+Linux/macOS:
+
+```bash
+export OPENROUTER_API_KEY="your-api-key"
+```
+
+Windows:
+
+```powershell
+$env:OPENROUTER_API_KEY = "your-api-key"
+```
+
+Next, create `words.csv` in the project directory. The script expects two
+columns: `word` and `example_sentence`. The `example_sentence` column gives the
+model context to disambiguate words with multiple meanings (such as `fall` or
+`kind`).
+
+```csv
+word,example_sentence
+back; behind,It's located behind the house.
+cafe,I'll go to the new café.
+ear,The dog is scratching its ear.
+fall,The phone fell in the water.
+garden; park,The garden behind the house is pretty.
+I; me,I am thirsty.
+kind,He is very kind.
+lake,The lake here is very peaceful.
+meter,Go straight another 100 meters.
+```
+
+## Configure the model and tags
+
+Unlike a text-generation LLM, Jev is a decision model that takes a state payload
+and questions, then returns structured probabilities. Here we use `noul`
+questions, which represent yes-or-no conditions and return a probability between
+`0` and `1`.
+
+Save the following configuration as `config.yaml`. Each entry under `tags`
+defines the question prompt (`instructions`) along with explicit `true_when` and
+`false_when` criteria. The `minimum_confidence` field sets the probability
+threshold required to apply a tag.
+
+```yaml
+model: typesafe/jev-1.14
+additional_notes: >-
+  Classify the word alone. Use the example sentence only to disambiguate the
+  intended meaning and grammatical role of the word in context.
+minimum_confidence: 0.6
+tags:
+  - name: Activity
+    instructions: Does the word denote an activity, sport, hobby, or physical action?
+    true_when: "The word names or describes an activity, sport, hobby, task, or action (e.g., swimming, soccer, cooking)."
+    false_when: "The word is a person, object, place, quality, or abstract/stative verb (e.g., chair, happy, exist)."
+
+  - name: Adjective
+    instructions: Is the word used as an adjective in the example sentence?
+    true_when: "The word modifies a noun or pronoun to describe a quality, state, or trait."
+    false_when: "The word functions as a noun, verb, adverb, pronoun, or determiner (e.g., the, my, very)."
+
+  - name: Health
+    instructions: Does the word relate to health, medicine, or the body?
+    true_when: "The word refers to the body, anatomy, illness, symptoms, fitness, or medical care."
+    false_when: "The word has no health or body meaning itself, even if the example sentence is about health."
+
+  - name: Nature
+    instructions: Does the word belong to the natural world?
+    true_when: "The word refers to a plant, animal, weather, landscape, natural element, or outdoor feature."
+    false_when: "The word refers to a human-made item, building, or unrelated concept, even if the example sentence is about the outdoors."
+
+  - name: Navigation
+    instructions: Does the word express navigation, direction, or wayfinding?
+    true_when: "The word refers to a direction, compass point, route, turn, map, or wayfinding action."
+    false_when: "The word names a general place, object, or motion without directional or route meaning."
+
+  - name: Noun
+    instructions: Is the word used as a noun in the example sentence?
+    true_when: "The word names a person, place, thing, substance, event, or idea (including proper nouns)."
+    false_when: "The word functions as a pronoun, verb, adjective, adverb, or particle in the example sentence."
+
+  - name: People
+    instructions: Does the word refer to a person, group of people, or human relationship?
+    true_when: "The word names a person, profession, role, social group, or relationship."
+    false_when: "The word is a pronoun, action, trait, object, or place, even if people appear in the example sentence."
+
+  - name: Pronoun
+    instructions: Is the word used as a pronoun in the example sentence?
+    true_when: "The word replaces a noun or noun phrase (e.g., I, you, it, they, someone, who, standalone 'this')."
+    false_when: "The word is a noun, proper name, or a determiner modifying a following noun (e.g., 'this book')."
+
+  - name: Verb
+    instructions: Is the word used as a verb in the example sentence?
+    true_when: "The word expresses an action, occurrence, or state of being as a verb."
+    false_when: "The word functions as a noun, adjective, adverb, or other non-verb in the example sentence."
+```
+
+## Write `main.py`
+
+Replace the boilerplate contents of `main.py` with the code below.
+
+First, add the imports and a helper to load `config.yaml`:
+
+```python
+import csv
+import json
+import os
+from pathlib import Path
+from typing import Any
+from urllib.request import Request, urlopen
+
+import yaml
+
+
+def load_config() -> dict[str, Any]:
+    with Path("config.yaml").open(encoding="utf-8") as file:
+        return yaml.safe_load(file)
+```
+
+Next, write `get_tags` to evaluate a single CSV row. For each tag in
+`config.yaml`, it builds a `noul` question keyed as `tag_0`, `tag_1`, and so on,
+prepending `additional_notes` to the tag's instructions. It sends the row's
+`word` and `example_sentence` as the `state` payload to OpenRouter's Decisions
+API (`https://openrouter.ai/api/alpha/decisions`), then returns the names of
+tags whose `noul` probability meets `minimum_confidence`:
+
+```python
+def get_tags(row: dict[str, str], config: dict[str, Any]) -> list[str]:
+    api_key = os.getenv("OPENROUTER_API_KEY")
+    if not api_key:
+        raise ValueError("Set the OPENROUTER_API_KEY environment variable.")
+
+    questions = {
+        f"tag_{index}": {
+            "type": "noul",
+            "instructions": f"{config['additional_notes']}\n\n{tag['instructions']}",
+            "criteria": {
+                "true": tag["true_when"],
+                "false": tag["false_when"],
+            },
+        }
+        for index, tag in enumerate(config["tags"])
+    }
+
+    payload = json.dumps(
+        {
+            "model": config["model"],
+            "state": {
+                "word": row["word"],
+                "example_sentence": row["example_sentence"],
+            },
+            "questions": questions,
+        }
+    ).encode("utf-8")
+
+    request = Request(
+        "https://openrouter.ai/api/alpha/decisions",
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+    )
+
+    with urlopen(request, timeout=30) as response:
+        answers = json.load(response)["answers"]
+
+    return [
+        tag["name"]
+        for index, tag in enumerate(config["tags"])
+        if answers[f"tag_{index}"]["noul"] >= config["minimum_confidence"]
+    ]
+```
+
+Finally, add `tag_csv` and `main` to read `words.csv`, attach the
+space-separated tags to each row, and write the result to `tagged-words.csv`:
+
+```python
+def tag_csv(config: dict[str, Any]) -> None:
+    with Path("words.csv").open(encoding="utf-8-sig", newline="") as file:
+        reader = csv.DictReader(file)
+        if not reader.fieldnames:
+            raise ValueError("words.csv is empty or missing a header row.")
+        rows = list(reader)
+        fieldnames = [*reader.fieldnames, "tags"]
+
+    tagged_rows = []
+    for row in rows:
+        row["tags"] = " ".join(get_tags(row, config))
+        tagged_rows.append(row)
+
+    with Path("tagged-words.csv").open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(tagged_rows)
+
+
+def main() -> None:
+    config = load_config()
+    tag_csv(config)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+## Run the script
+
+Run the script with the following command:
+
+```bash
+uv run main.py
+```
+
+The script reads `config.yaml` and `words.csv`, queries Jev once per row, and
+writes a new `tagged-words.csv` file. Depending on the results returned, the
+output will look similar to this:
+
+```csv
+word,example_sentence,tags
+back; behind,It's located behind the house.,Navigation
+cafe,I'll go to the new café.,Noun
+ear,The dog is scratching its ear.,Health Nature Noun
+fall,The phone fell in the water.,Activity Verb
+garden; park,The garden behind the house is pretty.,Nature Noun
+I; me,I am thirsty.,Pronoun
+kind,He is very kind.,Adjective
+lake,The lake here is very peaceful.,Nature Noun
+meter,Go straight another 100 meters.,Noun
+```
+
+You now have a working vocabulary tagger that reads entries from a CSV file,
+evaluates them with Jev, and writes matching tags. Because the tag definitions,
+criteria, and `minimum_confidence` threshold all live in `config.yaml`, you can
+adjust how words are classified.
+
+The code for everything in this post is available on GitHub at
+[https://github.com/travishorn/vocab_tagger_blog_post](https://github.com/travishorn/vocab_tagger_blog_post).
+
+## Ideas for improvement
+
+This script is pretty minimal. If you adapt it for larger or recurring datasets,
+you might consider adding:
+
+- CLI arguments (via `argparse`) for input, output, and config file paths.
+- Configurable input columns in `config.yaml` instead of hardcoding `word` and
+  `example_sentence`.
+- Header validation so missing or unexpected CSV columns fail before any API
+  calls are made.
+- HTML stripping or text normalization if your vocabulary entries come from
+  rich-text flashcards.
+- Support for preserving and deduplicating an existing `tags` column.
+- Retries with backoff for transient HTTP errors or rate limits, plus progress
+  output for large files.
+- A review queue for borderline scores (for example, probabilities between `0.4`
+  and `0.6`) instead of treating everything below the threshold as negative.
+- Unit tests covering `minimum_confidence` filtering, tag formatting, and CSV
+  round-tripping.
+
+Photo by [laura adai](https://unsplash.com/@lauraadaiphoto) on
+[Unsplash](https://unsplash.com).
