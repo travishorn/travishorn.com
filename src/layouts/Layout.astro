@@ -20,6 +20,10 @@ const optimizedDefaultCover = await getImage({ src: defaultCover });
 const pageTitle = title ?? siteTitle;
 const pageDescription = description ?? siteDescription;
 const pageOgImage = ogImage || optimizedDefaultCover.src;
+const canonicalUrl = new URL(Astro.url.pathname, Astro.site ?? Astro.url.origin);
+if (!canonicalUrl.pathname.endsWith("/")) {
+  canonicalUrl.pathname += "/";
+}
 ---
 
 <html lang="en">
@@ -51,10 +55,11 @@ const pageOgImage = ogImage || optimizedDefaultCover.src;
     <title>{pageTitle}</title>
 
     <meta name="description" content={pageDescription} />
+    <link rel="canonical" href={canonicalUrl.toString()} />
 
     <!-- Open Graph / Facebook -->
     <meta property="og:type" content="website" />
-    <meta property="og:url" content={Astro.url} />
+    <meta property="og:url" content={canonicalUrl.toString()} />
     <meta property="og:title" content={pageTitle} />
     <meta property="og:description" content={pageDescription} />
     <meta
@@ -64,7 +69,7 @@ const pageOgImage = ogImage || optimizedDefaultCover.src;
 
     <!-- Twitter -->
     <meta property="twitter:card" content="summary_large_image" />
-    <meta property="twitter:url" content={Astro.url} />
+    <meta property="twitter:url" content={canonicalUrl.toString()} />
     <meta property="twitter:title" content={pageTitle} />
     <meta property="twitter:description" content={pageDescription} />
     <meta

@@ -12,6 +12,7 @@ export default defineConfig({
   },
 
   site: "https://travishorn.com",
+  trailingSlash: "always",
   integrations: [mdx(), sitemap()],
 
   build: {
